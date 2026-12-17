@@ -155,7 +155,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: FOLDERWIDGET15-0.1.0-rootless
+          name: FOLDERWIDGET15-0.1.1-rootless
           path: |
             FolderWidget15_Dopamine_Rootless.deb
             FolderWidget15_Source.zip
