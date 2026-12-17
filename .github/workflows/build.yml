@@ -1,0 +1,174 @@
+name: Build FolderWidget15
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Unpack project zip if needed
+        run: |
+          if [ ! -f Makefile ]; then
+            for z in *.zip; do unzip -o "$z"; done
+          fi
+          if [ -d FolderWidget15 ] && [ -f FolderWidget15/Makefile ]; then
+            cp -R FolderWidget15/. .
+          fi
+          ls -la
+          test -f Makefile
+          test -f FolderWidget15.plist
+          # Every plist must be readable by the mobile user
+          # (SpringBoard / Settings). A 640 plist can make the loader
+          # or PreferenceLoader skip this tweak entirely (AGENTS.md).
+          find . -name '*.plist' -exec chmod 644 {} +
+          ls -l FolderWidget15.plist prefs/entry.plist prefs/Resources/Root.plist
+
+      - name: Install build tools (ldid, dpkg)
+        run: |
+          brew install ldid dpkg || brew install ldid dpkg
+          which ldid
+          which dpkg-deb || true
+
+      - name: Install Theos
+        run: |
+          export THEOS="$HOME/theos"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          git clone --recursive https://github.com/theos/theos.git "$THEOS"
+          rm -rf "$THEOS/sdks"
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$THEOS/sdks"
+          git -C "$THEOS/sdks" sparse-checkout set iPhoneOS16.5.sdk
+          ls "$THEOS/sdks"
+          xcodebuild -version
+
+      - name: Build package (rootless, arm64)
+        run: |
+          set -o pipefail
+          make clean
+          make package FINALPACKAGE=1 2>&1 | tee build.log
+          ls -lh packages/
+
+      - name: Inspect Debian package
+        run: |
+          set -e
+          set -o pipefail
+          DEB="$(ls packages/*.deb | head -n 1)"
+          echo "DEB=$DEB"
+          {
+            echo "=== Package file ==="
+            echo "$DEB"
+            echo
+            echo "=== .deb members (ar t) / data compression ==="
+            ar t "$DEB" || true
+            echo "data member above shows the compression"
+            echo "(data.tar.gz = gzip, data.tar.xz = xz, data.tar.lzma = lzma)."
+            echo
+            echo "=== Control metadata (dpkg-deb -f) ==="
+            dpkg-deb -f "$DEB"
+            echo
+            echo "=== Contents (dpkg-deb -c) ==="
+            dpkg-deb -c "$DEB"
+            echo
+            echo "=== Required files check ==="
+            dpkg-deb -c "$DEB" | grep -E "FolderWidget15\.dylib" || { echo "MISSING: FolderWidget15.dylib"; exit 1; }
+            dpkg-deb -c "$DEB" | grep -E "FolderWidget15\.plist" || { echo "MISSING: FolderWidget15.plist"; exit 1; }
+            dpkg-deb -c "$DEB" | grep -E "FolderWidget15Prefs" || { echo "MISSING: FolderWidget15Prefs bundle"; exit 1; }
+            echo "dylib, plist and prefs bundle are present."
+            echo
+            echo "=== Extract and inspect ==="
+            rm -rf pkg_inspect && mkdir -p pkg_inspect
+            dpkg-deb -x "$DEB" pkg_inspect
+            find pkg_inspect | sort
+            echo
+            echo "=== Rootless layout check ==="
+            find pkg_inspect -path '*var/jb*' -name 'FolderWidget15.dylib' | grep -q . \
+              && echo "Rootless layout OK (/var/jb)" \
+              || { echo "Rootless layout NG: dylib not under var/jb"; exit 1; }
+            echo
+            echo "=== Permission check: every plist 644, every folder 755 ==="
+            BAD=0
+            while IFS= read -r p; do
+              [ -z "$p" ] && continue
+              perm="$(stat -f '%Lp' "$p")"
+              echo "plist $perm $p"
+              if [ "$perm" != "644" ]; then echo "NG: plist not 644: $p"; BAD=1; fi
+            done <<EOF
+          $(find pkg_inspect -name '*.plist')
+          EOF
+            while IFS= read -r d; do
+              [ -z "$d" ] && continue
+              perm="$(stat -f '%Lp' "$d")"
+              if [ "$perm" != "755" ]; then echo "NG: folder not 755: $perm $d"; BAD=1; fi
+            done <<EOF
+          $(find pkg_inspect -type d)
+          EOF
+            if [ "$BAD" != "0" ]; then echo "Permission check FAILED"; exit 1; fi
+            echo "Permission check OK: all plists 644, all folders 755"
+            echo
+            echo "=== Filter plist contents (SpringBoard only) ==="
+            PLIST_PATH="$(find pkg_inspect -path '*DynamicLibraries*' -name 'FolderWidget15.plist' | head -n 1)"
+            if [ -z "$PLIST_PATH" ]; then PLIST_PATH="$(find pkg_inspect -name 'FolderWidget15.plist' | head -n 1)"; fi
+            echo "Plist path in package: $PLIST_PATH"
+            cat "$PLIST_PATH"
+            grep -q "com.apple.springboard" "$PLIST_PATH" \
+              && echo "Filter target OK: com.apple.springboard" \
+              || { echo "Filter target NG: SpringBoard missing"; exit 1; }
+            if grep -q "com.apple.UIKit" "$PLIST_PATH"; then
+              echo "Filter target NG: com.apple.UIKit found (must be SpringBoard only)"; exit 1
+            fi
+            echo
+            echo "=== Dylib architecture (must be arm64) ==="
+            DYLIB_PATH="$(find pkg_inspect -name 'FolderWidget15.dylib' | head -n 1)"
+            echo "Dylib path in package: $DYLIB_PATH"
+            file "$DYLIB_PATH"
+            file "$DYLIB_PATH" | grep -q "arm64" \
+              && echo "Dylib arch OK: arm64" || { echo "Dylib arch NG"; exit 1; }
+            (lipo -info "$DYLIB_PATH" || true)
+            echo
+            echo "=== Dylib linked libraries (otool -L) ==="
+            (otool -L "$DYLIB_PATH" || true)
+            echo
+            echo "=== Prefs bundle architecture ==="
+            PREFS_BIN="$(find pkg_inspect -path '*FolderWidget15Prefs*' -type f ! -name '*.plist' | head -n 1)"
+            echo "Prefs binary: $PREFS_BIN"
+            file "$PREFS_BIN"
+            file "$PREFS_BIN" | grep -q "arm64" \
+              && echo "Prefs arch OK: arm64" || { echo "Prefs arch NG"; exit 1; }
+          } 2>&1 | tee inspection_report.txt
+          cp "$DEB" FolderWidget15_Dopamine_Rootless.deb
+
+      - name: Prepare source ZIP
+        run: |
+          rm -rf source_zip && mkdir -p source_zip/FolderWidget15
+          cp -R Makefile control Tweak.x FWManager.h FWManager.m FWOverlay.h FWOverlay.m FolderWidget15.plist README_JP.md DESIGN.md prefs .github source_zip/FolderWidget15/
+          find source_zip -type d -exec chmod 755 {} +
+          find source_zip -type f -exec chmod 644 {} +
+          (cd source_zip && zip -r ../FolderWidget15_Source.zip FolderWidget15)
+          ls -lh FolderWidget15_Source.zip FolderWidget15_Dopamine_Rootless.deb build.log inspection_report.txt
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: FOLDERWIDGET15-0.1.0-rootless
+          path: |
+            FolderWidget15_Dopamine_Rootless.deb
+            FolderWidget15_Source.zip
+            build.log
+            inspection_report.txt
+          if-no-files-found: error
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: folderwidget15-build-log-failure
+          path: |
+            build.log
+            inspection_report.txt
+          if-no-files-found: ignore
